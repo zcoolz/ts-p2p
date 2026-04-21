@@ -4,7 +4,7 @@ import { noise } from '@chainsafe/libp2p-noise';
 import { yamux } from '@chainsafe/libp2p-yamux';
 import { bootstrap } from '@libp2p/bootstrap';
 import { kadDHT } from '@libp2p/kad-dht';
-import { gossipsub, type GossipSub } from '@chainsafe/libp2p-gossipsub';
+import { gossipsub } from '@chainsafe/libp2p-gossipsub';
 import { preSharedKey } from '@libp2p/pnet';
 import { pubsubPeerDiscovery } from '@libp2p/pubsub-peer-discovery';
 import { identify } from '@libp2p/identify';
@@ -12,44 +12,40 @@ import { ping } from '@libp2p/ping';
 import { multiaddr } from '@multiformats/multiaddr';
 import { generateKeyPair } from '@libp2p/crypto/keys';
 import type { PrivateKey } from '@libp2p/interface';
+import {
+  type Network,
+  getDefaultBootstrapPeers,
+  allTopics,
+  defaultConnectionConfig,
+} from './defaults.js';
+
+// Re-export defaults so consumers get everything from one import.
+export * from './defaults.js';
 
 // Type definitions
 type MessageCallback = (data: Uint8Array, topic: Topic, from: string) => void;
 
 /**
- * Topic types for Teranode P2P messages
- * 
- * 'bitcoin/mainnet-bestblock' is for the best block message
- * 'bitcoin/mainnet-block' is for when miners find a block solution
- * 'bitcoin/mainnet-subtree' is for when a subtree is created
- * 'bitcoin/mainnet-mining_on' is for when mining is enabled
- * 'bitcoin/mainnet-handshake' is for when a peer connects to the network
- * 'bitcoin/mainnet-rejected_tx' is for when a transaction is rejected
+ * Topic type for Teranode P2P messages.
+ *
+ * Accepts the canonical format from the Go reference client
+ * (e.g. 'teranode/bitcoin/1.0.0/mainnet-block') as well as the
+ * legacy short format (e.g. 'bitcoin/mainnet-block') for
+ * backwards compatibility.
  */
-export type Topic = 
-'bitcoin/mainnet-bestblock' |
-'bitcoin/mainnet-block' |
-'bitcoin/mainnet-subtree' |
-'bitcoin/mainnet-mining_on' |
-'bitcoin/mainnet-handshake' |
-'bitcoin/mainnet-rejected_tx' |
-'bitcoin/testnet-bestblock' |
-'bitcoin/testnet-block' |
-'bitcoin/testnet-subtree' |
-'bitcoin/testnet-mining_on' |
-'bitcoin/testnet-handshake' |
-'bitcoin/testnet-rejected_tx'
+export type Topic = string
 
-type TopicCallbacks = Partial<Record<Topic, MessageCallback>>;
+type TopicCallbacks = Record<string, MessageCallback>;
 
 interface SubscriberConfig {
-  bootstrapPeers?: string[]; // Array of bootstrap peer multiaddrs
-  staticPeers?: string[]; // Optional array of static peer multiaddrs
-  sharedKey?: string; // Hex string of the shared PSK (without headers)
-  dhtProtocolID?: string; // DHT protocol prefix, default '/teranode'
-  topics?: Topic[]; // Array of topics to subscribe to
+  network?: Network;          // 'main' | 'test' | 'stn' — default 'main'
+  bootstrapPeers?: string[];  // Override bootstrap peer multiaddrs
+  staticPeers?: string[];     // Additional static peer multiaddrs
+  sharedKey?: string;         // Hex PSK — omit for public networks
+  dhtProtocolID?: string;     // DHT protocol prefix, default '/teranode'
+  topics?: string[];          // Override topics to subscribe to
   listenAddresses?: string[]; // Listening addresses
-  usePrivateDHT?: boolean; // Whether to use private DHT
+  usePrivateDHT?: boolean;    // Whether to use private DHT
 }
 
 interface TeranodeListenerConfig extends Omit<SubscriberConfig, 'topics'> {
@@ -65,6 +61,11 @@ export class TeranodeListener {
   private topicCallbacks: TopicCallbacks;
   private config: TeranodeListenerConfig;
   private reconnectionInterval?: NodeJS.Timeout;
+  private peerHealthInterval?: NodeJS.Timeout;
+  private zeroPeerStreak: number = 0;
+  private reconnectCount: number = 0;
+  private reconnecting: boolean = false;
+  private sigintRegistered: boolean = false;
 
   /**
    * Creates a new TeranodeListener instance.
@@ -74,7 +75,7 @@ export class TeranodeListener {
   constructor(topicCallbacks: TopicCallbacks, config: TeranodeListenerConfig = {}) {
     this.topicCallbacks = topicCallbacks;
     this.config = config;
-    
+
     // Start the listener automatically
     this.start().catch(console.error);
   }
@@ -94,26 +95,25 @@ export class TeranodeListener {
       topics
     };
 
-    // Create the libp2p node using the same logic as startSubscriber
+    // Resolve network and apply defaults from the Go reference client
+    const network: Network = fullConfig.network ?? 'main';
     const {
-      bootstrapPeers = ['/dns4/teranode-bootstrap.bsvb.tech/tcp/9901/p2p/12D3KooWESmhNAN8s6NPdGNvJH3zJ4wMKDxapXKNUe2DzkAwKYqK'],
-      staticPeers = [
-        '/dns4/teranode-mainnet-peer.taal.com/tcp/9905/p2p/12D3KooWJGPdPPw72GU6gFF4LqUjeFF7qmPCS2bZK8ywMvybYfXD',
-        '/dns4/teranode-mainnet-us-01.bsvb.tech/tcp/9905/p2p/12D3KooWPJAHHaNy5BsViK1B5iTQmz5cLaUheAKEuNkHqMbwZ8jd',
-        '/dns4/teranode-eks-mainnet-us-1-peer.bsvb.tech/tcp/9911/p2p/12D3KooWFjGChbwVteGsqH6NfHtKbtdW5XgnvmQRpem2kUAQjsGq',
-        '/dns4/bsva-ovh-teranode-eu-1.bsvb.tech/tcp/9905/p2p/12D3KooWAdBeSVue71DTmfMEKyBG2s1hg91zJnze85rt2uKCZWbW',
-        '/dns4/teranode-eks-mainnet-eu-1-peer.bsvb.tech/tcp/9911/p2p/12D3KooWRioUF2AYvC6ofiXhjE5V3MLiVrRKMAEyHiz5iYQgnB5f'
-      ],
-      sharedKey = '285b49e6d910726a70f205086c39cbac6d8dcc47839053a21b1f614773bbc137',
+      bootstrapPeers = getDefaultBootstrapPeers(network),
+      staticPeers = [],
+      sharedKey,
       dhtProtocolID = '/teranode',
-      listenAddresses = ['/ip4/127.0.0.1/tcp/9901'],
-      usePrivateDHT = true,
+      listenAddresses = [defaultConnectionConfig.listenAddress],
     } = fullConfig;
 
-    // Format the PSK
-    const pskText = `/key/swarm/psk/1.0.0/\n/base16/\n${sharedKey}`;
-    const psk = new TextEncoder().encode(pskText);
-    const connectionProtector = preSharedKey({ psk });
+    // PSK is optional — only used for private networks.
+    // Public Teranode networks (mainnet/testnet/stn) do not require a PSK.
+    let connectionProtector;
+    if (sharedKey) {
+      const pskText = `/key/swarm/psk/1.0.0/\n/base16/\n${sharedKey}`;
+      const psk = new TextEncoder().encode(pskText);
+      connectionProtector = preSharedKey({ psk });
+    }
+
     const privateKey: PrivateKey = await generateKeyPair('Ed25519');
 
     this.node = await createLibp2p({
@@ -124,7 +124,10 @@ export class TeranodeListener {
       transports: [tcp()],
       connectionEncrypters: [noise()],
       streamMuxers: [yamux()],
-      connectionProtector,
+      ...(connectionProtector ? { connectionProtector } : {}),
+      connectionManager: {
+        maxConnections: defaultConnectionConfig.maxConnections,
+      },
       peerDiscovery: [
         bootstrap({ list: bootstrapPeers }),
         pubsubPeerDiscovery({
@@ -166,8 +169,14 @@ export class TeranodeListener {
       this.reconnectionInterval = this.startStaticPeerMonitoring(staticPeers);
     }
 
-    // Handle graceful shutdown
-    process.on('SIGINT', () => this.stop());
+    // Start peer health monitor (auto-reconnect on sustained peer loss)
+    this.startPeerHealthMonitor();
+
+    // Handle graceful shutdown (register once, not on every restart)
+    if (!this.sigintRegistered) {
+      process.on('SIGINT', () => this.stop());
+      this.sigintRegistered = true;
+    }
   }
 
   /**
@@ -179,7 +188,13 @@ export class TeranodeListener {
     }
 
     console.log('Stopping TeranodeListener...');
-    
+
+    if (this.peerHealthInterval) {
+      clearInterval(this.peerHealthInterval);
+      this.peerHealthInterval = undefined;
+    }
+    this.zeroPeerStreak = 0;
+
     if (this.reconnectionInterval) {
       clearInterval(this.reconnectionInterval);
     }
@@ -190,11 +205,39 @@ export class TeranodeListener {
   }
 
   /**
+   * Restart the listener with a fresh libp2p node.
+   * Called automatically when peers drop to 0 for 60+ seconds.
+   */
+  async restart(): Promise<void> {
+    if (this.reconnecting) return;
+    this.reconnecting = true;
+    this.reconnectCount++;
+
+    try {
+      console.log(`TeranodeListener: reconnect attempt #${this.reconnectCount}`);
+      await this.stop();
+      await this.start();
+      console.log(`TeranodeListener: reconnected successfully (attempt #${this.reconnectCount})`);
+    } catch (err) {
+      console.error('TeranodeListener: reconnect failed:', err);
+    } finally {
+      this.reconnecting = false;
+    }
+  }
+
+  /**
+   * Get the number of times the listener has auto-reconnected.
+   */
+  getReconnectCount(): number {
+    return this.reconnectCount;
+  }
+
+  /**
    * Add a new topic callback
    */
   addTopicCallback(topic: Topic, callback: MessageCallback): void {
     this.topicCallbacks[topic] = callback;
-    
+
     if (this.node) {
       (this.node.services.pubsub as any).subscribe(topic);
       console.log(`Subscribed to new topic: ${topic}`);
@@ -206,7 +249,7 @@ export class TeranodeListener {
    */
   removeTopicCallback(topic: Topic): void {
     delete this.topicCallbacks[topic];
-    
+
     if (this.node) {
       (this.node.services.pubsub as any).unsubscribe(topic);
       console.log(`Unsubscribed from topic: ${topic}`);
@@ -253,7 +296,7 @@ export class TeranodeListener {
       const msg = evt.detail.msg;
       const topicKey = msg.topic as Topic;
       const callback = this.topicCallbacks[topicKey];
-      
+
       if (callback) {
         try {
           callback(msg.data, topicKey, evt.detail.propagationSource.toString());
@@ -289,6 +332,25 @@ export class TeranodeListener {
     console.log(`Static peer connection complete. Total connected peers: ${this.node.getPeers().length}`);
   }
 
+  private startPeerHealthMonitor(): void {
+    this.peerHealthInterval = setInterval(async () => {
+      if (!this.node || this.reconnecting) return;
+
+      const peers = this.getConnectedPeerCount();
+
+      if (peers === 0) {
+        this.zeroPeerStreak++;
+        if (this.zeroPeerStreak >= 4) {
+          console.log(`TeranodeListener: 0 peers for ${this.zeroPeerStreak * 15}s — restarting...`);
+          this.zeroPeerStreak = 0;
+          await this.restart();
+        }
+      } else {
+        this.zeroPeerStreak = 0;
+      }
+    }, 15000);
+  }
+
   private startStaticPeerMonitoring(staticPeers: string[]): NodeJS.Timeout {
     return setInterval(async () => {
       if (!this.node) return;
@@ -319,35 +381,23 @@ export class TeranodeListener {
 }
 
 export async function startSubscriber(config: SubscriberConfig = {}): Promise<void> {
+  const network: Network = config.network ?? 'main';
   const {
-    bootstrapPeers = ['/dns4/teranode-bootstrap.bsvb.tech/tcp/9901/p2p/12D3KooWESmhNAN8s6NPdGNvJH3zJ4wMKDxapXKNUe2DzkAwKYqK'],
-    staticPeers = [
-      // Active Teranode peers discovered from Go implementation
-      '/dns4/teranode-mainnet-peer.taal.com/tcp/9905/p2p/12D3KooWJGPdPPw72GU6gFF4LqUjeFF7qmPCS2bZK8ywMvybYfXD',
-      '/dns4/teranode-mainnet-us-01.bsvb.tech/tcp/9905/p2p/12D3KooWPJAHHaNy5BsViK1B5iTQmz5cLaUheAKEuNkHqMbwZ8jd',
-      '/dns4/teranode-eks-mainnet-us-1-peer.bsvb.tech/tcp/9911/p2p/12D3KooWFjGChbwVteGsqH6NfHtKbtdW5XgnvmQRpem2kUAQjsGq',
-      '/dns4/bsva-ovh-teranode-eu-1.bsvb.tech/tcp/9905/p2p/12D3KooWAdBeSVue71DTmfMEKyBG2s1hg91zJnze85rt2uKCZWbW',
-      '/dns4/teranode-eks-mainnet-eu-1-peer.bsvb.tech/tcp/9911/p2p/12D3KooWRioUF2AYvC6ofiXhjE5V3MLiVrRKMAEyHiz5iYQgnB5f'
-    ],
-    sharedKey = '285b49e6d910726a70f205086c39cbac6d8dcc47839053a21b1f614773bbc137',
+    bootstrapPeers = getDefaultBootstrapPeers(network),
+    staticPeers = [],
+    sharedKey,
     dhtProtocolID = '/teranode',
-    topics = [
-      'bitcoin/mainnet-bestblock',
-      'bitcoin/mainnet-block',
-      'bitcoin/mainnet-subtree',
-      'bitcoin/mainnet-mining_on',
-      'bitcoin/mainnet-handshake',
-      'bitcoin/mainnet-rejected_tx'
-    ],
-    listenAddresses = ['/ip4/127.0.0.1/tcp/9901'],
-    usePrivateDHT = true,
+    topics = allTopics(network),
+    listenAddresses = [defaultConnectionConfig.listenAddress],
   } = config;
 
-  // Format the PSK
-  const pskText = `/key/swarm/psk/1.0.0/\n/base16/\n${sharedKey}`;
-  const psk = new TextEncoder().encode(pskText);
-
-  const connectionProtector = preSharedKey({ psk });
+  // PSK is optional — only used for private networks.
+  let connectionProtector;
+  if (sharedKey) {
+    const pskText = `/key/swarm/psk/1.0.0/\n/base16/\n${sharedKey}`;
+    const psk = new TextEncoder().encode(pskText);
+    connectionProtector = preSharedKey({ psk });
+  }
 
   const privateKey: PrivateKey = await generateKeyPair('Ed25519');
 
@@ -359,7 +409,10 @@ export async function startSubscriber(config: SubscriberConfig = {}): Promise<vo
     transports: [tcp()],
     connectionEncrypters: [noise()],
     streamMuxers: [yamux()],
-    connectionProtector,
+    ...(connectionProtector ? { connectionProtector } : {}),
+    connectionManager: {
+      maxConnections: defaultConnectionConfig.maxConnections,
+    },
     peerDiscovery: [
       bootstrap({ list: bootstrapPeers }),
       pubsubPeerDiscovery({
@@ -404,12 +457,6 @@ export async function startSubscriber(config: SubscriberConfig = {}): Promise<vo
     console.log('❌ Peer disconnected:', evt.detail.toString());
     console.log('Remaining connected peers:', node.getPeers().length);
   });
-
-  // Subscribe to topics and handle messages
-  // node.services.pubsub.addEventListener('gossipsub:message', (evt) => {
-  //   const msg = evt.detail.msg;
-  //   console.log(`[${msg.topic}] ${msg.data} - from: ${evt.detail.propagationSource}`);
-  // });
 
   for (const topic of topics) {
     (node.services.pubsub as any).subscribe(topic);
