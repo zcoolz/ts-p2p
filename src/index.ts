@@ -4,7 +4,7 @@ import { noise } from '@chainsafe/libp2p-noise';
 import { yamux } from '@chainsafe/libp2p-yamux';
 import { bootstrap } from '@libp2p/bootstrap';
 import { kadDHT } from '@libp2p/kad-dht';
-import { gossipsub } from '@chainsafe/libp2p-gossipsub';
+import { gossipsub, type GossipSub } from '@chainsafe/libp2p-gossipsub';
 import { preSharedKey } from '@libp2p/pnet';
 import { pubsubPeerDiscovery } from '@libp2p/pubsub-peer-discovery';
 import { identify } from '@libp2p/identify';
@@ -19,11 +19,20 @@ import {
   defaultConnectionConfig,
 } from './defaults.js';
 
-// Re-export defaults so consumers get everything from one import.
+// Re-export defaults and message types so consumers get everything from one import.
 export * from './defaults.js';
+export * from './messages.js';
+
+import { decodeMessage, tryDecodeMessage, type DecodedMessage, type TeranodeMessage } from './messages.js';
 
 // Type definitions
 type MessageCallback = (data: Uint8Array, topic: Topic, from: string) => void;
+
+/**
+ * Callback that receives a decoded message instead of raw bytes.
+ * Used when `decodeMessages: true` is set in the listener config.
+ */
+type DecodedMessageCallback = (message: DecodedMessage, topic: Topic, from: string) => void;
 
 /**
  * Topic type for Teranode P2P messages.
@@ -35,7 +44,7 @@ type MessageCallback = (data: Uint8Array, topic: Topic, from: string) => void;
  */
 export type Topic = string
 
-type TopicCallbacks = Record<string, MessageCallback>;
+type TopicCallbacks = Record<string, MessageCallback | DecodedMessageCallback>;
 
 interface SubscriberConfig {
   network?: Network;          // 'main' | 'test' | 'stn' — default 'main'
@@ -49,7 +58,16 @@ interface SubscriberConfig {
 }
 
 interface TeranodeListenerConfig extends Omit<SubscriberConfig, 'topics'> {
-  // Inherits all SubscriberConfig options except topics
+  /**
+   * When true, messages are automatically decoded from the two-layer
+   * JSON wire format (envelope + base64 payload) before being passed
+   * to callbacks. Callbacks receive DecodedMessage objects instead of
+   * raw Uint8Array.
+   *
+   * When false (default), callbacks receive raw Uint8Array for
+   * backward compatibility.
+   */
+  decodeMessages?: boolean;
 }
 
 /**
@@ -60,6 +78,7 @@ export class TeranodeListener {
   private node: Libp2p | null = null;
   private topicCallbacks: TopicCallbacks;
   private config: TeranodeListenerConfig;
+  private decodeMessages: boolean;
   private reconnectionInterval?: NodeJS.Timeout;
   private peerHealthInterval?: NodeJS.Timeout;
   private zeroPeerStreak: number = 0;
@@ -75,6 +94,7 @@ export class TeranodeListener {
   constructor(topicCallbacks: TopicCallbacks, config: TeranodeListenerConfig = {}) {
     this.topicCallbacks = topicCallbacks;
     this.config = config;
+    this.decodeMessages = config.decodeMessages ?? false;
 
     // Start the listener automatically
     this.start().catch(console.error);
@@ -237,7 +257,7 @@ export class TeranodeListener {
    */
   addTopicCallback(topic: Topic, callback: MessageCallback): void {
     this.topicCallbacks[topic] = callback;
-
+    
     if (this.node) {
       (this.node.services.pubsub as any).subscribe(topic);
       console.log(`Subscribed to new topic: ${topic}`);
@@ -249,7 +269,7 @@ export class TeranodeListener {
    */
   removeTopicCallback(topic: Topic): void {
     delete this.topicCallbacks[topic];
-
+    
     if (this.node) {
       (this.node.services.pubsub as any).unsubscribe(topic);
       console.log(`Unsubscribed from topic: ${topic}`);
@@ -299,7 +319,18 @@ export class TeranodeListener {
 
       if (callback) {
         try {
-          callback(msg.data, topicKey, evt.detail.propagationSource.toString());
+          if (this.decodeMessages) {
+            // Auto-decode: unwrap two-layer JSON, pass typed object.
+            // Non-JSON messages (libp2p discovery probes, control frames)
+            // are silently skipped — they're protocol noise, not application data.
+            const decoded = tryDecodeMessage(msg.data);
+            if (decoded) {
+              (callback as any)(decoded, topicKey, evt.detail.propagationSource.toString());
+            }
+          } else {
+            // Raw mode: pass Uint8Array (backward compatible)
+            callback(msg.data, topicKey, evt.detail.propagationSource.toString());
+          }
         } catch (error) {
           console.error(`Error in callback for topic ${topicKey}:`, error);
         }
@@ -457,6 +488,12 @@ export async function startSubscriber(config: SubscriberConfig = {}): Promise<vo
     console.log('❌ Peer disconnected:', evt.detail.toString());
     console.log('Remaining connected peers:', node.getPeers().length);
   });
+
+  // Subscribe to topics and handle messages
+  // node.services.pubsub.addEventListener('gossipsub:message', (evt) => {
+  //   const msg = evt.detail.msg;
+  //   console.log(`[${msg.topic}] ${msg.data} - from: ${evt.detail.propagationSource}`);
+  // });
 
   for (const topic of topics) {
     (node.services.pubsub as any).subscribe(topic);
